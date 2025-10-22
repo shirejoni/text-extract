@@ -6,11 +6,10 @@ import tempfile
 import asyncio
 from typing import Dict, Any
 
-app = FastAPI(title="Text Extract API", version="1.3")
+app = FastAPI(title="Text Extract API", version="1.4")
 
-# Supported file extensions
+# Only explicitly handle plain text files
 TEXT_BASED_EXTENSIONS = {'.yaml', '.yml', '.md', '.txt', '.json', '.xml', '.csv'}
-TEXTRACT_EXTENSIONS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.rtf'}
 
 
 def extract_text_content(file_path: str) -> Dict[str, Any]:
@@ -31,7 +30,9 @@ def extract_text_content(file_path: str) -> Dict[str, Any]:
 @app.post("/extract")
 async def extract_text(file: UploadFile = File(...)):
     """
-    Extract text from various file formats including YAML, MD, and other documents
+    Extract text from various file formats
+    - Text files (.txt, .md, .yaml, etc.) are read directly
+    - All other files are processed with textract
     """
     tmp_dir = tempfile.gettempdir()
     unique_name = f"{uuid.uuid4()}_{file.filename}"
@@ -50,9 +51,10 @@ async def extract_text(file: UploadFile = File(...)):
         with open(temp_path, "wb") as f:
             f.write(contents)
 
+        loop = asyncio.get_event_loop()
+
         # Handle text-based files directly
         if file_extension in TEXT_BASED_EXTENSIONS:
-            loop = asyncio.get_event_loop()
             text_data = await loop.run_in_executor(
                 None,
                 extract_text_content,
@@ -65,16 +67,14 @@ async def extract_text(file: UploadFile = File(...)):
                 "method": "direct_read"
             }
 
-        # Handle binary/structured documents with textract
-        elif file_extension in TEXTRACT_EXTENSIONS:
-            loop = asyncio.get_event_loop()
-
+        # Handle all other files with textract
+        else:
             try:
                 text_bytes = await loop.run_in_executor(
                     None,
                     lambda: textract.process(
                         temp_path,
-                        extension=file_extension,  # Explicitly specify extension
+                        extension=file_extension,
                         encoding="utf-8"
                     )
                 )
@@ -90,48 +90,26 @@ async def extract_text(file: UploadFile = File(...)):
             except Exception as textract_error:
                 error_msg = str(textract_error).lower()
 
-                # Fallback: try reading as text if it's a zip-related error
-                if "zip" in error_msg or "not a valid" in error_msg:
+                # Fallback: try reading as text if textract fails
+                if "zip" in error_msg or "not a valid" in error_msg or "unsupported" in error_msg:
                     try:
                         text_data = extract_text_content(temp_path)
                         return {
                             "filename": file.filename,
                             "content": text_data["raw_text"],
                             "method": "fallback_text",
-                            "warning": f"Document processing failed, used text fallback: {str(textract_error)}"
+                            "warning": f"Textract processing failed, used text fallback: {str(textract_error)}"
                         }
                     except Exception as fallback_error:
                         raise HTTPException(
                             status_code=400,
-                            detail=f"File appears corrupted. Original error: {str(textract_error)}"
+                            detail=f"Could not extract text. Textract error: {str(textract_error)}. Fallback error: {str(fallback_error)}"
                         )
 
-                # Re-raise if it's not a corruption issue
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Text extraction failed: {str(textract_error)}"
-                )
-
-        else:
-            # Unsupported file type - try textract anyway as last resort
-            try:
-                loop = asyncio.get_event_loop()
-                text_bytes = await loop.run_in_executor(
-                    None,
-                    lambda: textract.process(temp_path, encoding="utf-8")
-                )
-                text = text_bytes.decode("utf-8", errors="ignore").strip()
-
-                return {
-                    "filename": file.filename,
-                    "content": text,
-                    "method": "textract_experimental",
-                    "warning": "File type not explicitly supported"
-                }
-            except Exception as e:
+                # Re-raise if it's not a recoverable issue
                 raise HTTPException(
                     status_code=415,
-                    detail=f"Unsupported file type: {file_extension}. Error: {str(e)}"
+                    detail=f"Unsupported file type or extraction failed: {str(textract_error)}"
                 )
 
     except HTTPException:
@@ -157,13 +135,17 @@ async def supported_formats():
     List supported file formats
     """
     return {
-        "text_based": list(TEXT_BASED_EXTENSIONS),
-        "document_based": list(TEXTRACT_EXTENSIONS),
-        "note": "Other formats may work but are not guaranteed"
+        "text_based_direct": list(TEXT_BASED_EXTENSIONS),
+        "textract_supported": [
+            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+            ".odt", ".rtf", ".epub", ".html", ".htm", ".jpg", ".jpeg",
+            ".png", ".gif", ".tiff", ".bmp"
+        ],
+        "note": "Textract is used for all non-text files. Many formats are supported."
     }
 
 
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
-    return {"status": "healthy", "version": "1.3"}
+    return {"status": "healthy", "version": "1.4"}
