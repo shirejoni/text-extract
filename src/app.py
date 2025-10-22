@@ -4,91 +4,166 @@ import os
 import uuid
 import tempfile
 import asyncio
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
-app = FastAPI(title="Text Extract API", version="1.2")
+app = FastAPI(title="Text Extract API", version="1.3")
+
+# Supported file extensions
+TEXT_BASED_EXTENSIONS = {'.yaml', '.yml', '.md', '.txt', '.json', '.xml', '.csv'}
+TEXTRACT_EXTENSIONS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.rtf'}
 
 
 def extract_text_content(file_path: str) -> Dict[str, Any]:
     """
-    Extract YAML file content with optional parsing
-    Returns raw text and parsed data (if valid YAML)
+    Extract text file content directly
     """
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    return {
-        "raw_text": content,
-    }
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        return {"raw_text": content}
+    except UnicodeDecodeError:
+        # Try with different encoding if UTF-8 fails
+        with open(file_path, 'r', encoding='latin-1') as f:
+            content = f.read()
+        return {"raw_text": content}
 
 
 @app.post("/extract")
 async def extract_text(file: UploadFile = File(...)):
     """
-    Extract text from various file formats including YAML
+    Extract text from various file formats including YAML, MD, and other documents
     """
-    # Use a unique temp file to avoid collisions
     tmp_dir = tempfile.gettempdir()
     unique_name = f"{uuid.uuid4()}_{file.filename}"
     temp_path = os.path.join(tmp_dir, unique_name)
 
-    # Get file extension
     file_extension = os.path.splitext(file.filename)[1].lower()
 
     try:
-        # Read file contents asynchronously
+        # Read and write file contents
         contents = await file.read()
 
-        # Write file to temporary location
+        # Check if file is empty
+        if len(contents) == 0:
+            raise HTTPException(status_code=400, detail="File is empty")
+
         with open(temp_path, "wb") as f:
             f.write(contents)
 
-        # Check if it's a YAML file
-        if file_extension in ['.yaml', '.yml']:
+        # Handle text-based files directly
+        if file_extension in TEXT_BASED_EXTENSIONS:
             loop = asyncio.get_event_loop()
-            yaml_data = await loop.run_in_executor(
+            text_data = await loop.run_in_executor(
                 None,
                 extract_text_content,
                 temp_path
             )
 
-            response = {
-                "filename": file.filename,
-                "content": yaml_data["raw_text"]
-            }
-
-            return response
-
-        # For other file types, use textract
-        else:
-            loop = asyncio.get_event_loop()
-            text_bytes = await loop.run_in_executor(
-                None,
-                lambda: textract.process(
-                    temp_path,
-                    input_encoding="utf-8",
-                    output_encoding="utf-8"
-                )
-            )
-
-            # Decode text safely
-            text = text_bytes.decode("utf-8", errors="ignore").strip()
-
             return {
                 "filename": file.filename,
-                "content": text
+                "content": text_data["raw_text"],
+                "method": "direct_read"
             }
 
+        # Handle binary/structured documents with textract
+        elif file_extension in TEXTRACT_EXTENSIONS:
+            loop = asyncio.get_event_loop()
+
+            try:
+                text_bytes = await loop.run_in_executor(
+                    None,
+                    lambda: textract.process(
+                        temp_path,
+                        extension=file_extension,  # Explicitly specify extension
+                        encoding="utf-8"
+                    )
+                )
+
+                text = text_bytes.decode("utf-8", errors="ignore").strip()
+
+                return {
+                    "filename": file.filename,
+                    "content": text,
+                    "method": "textract"
+                }
+
+            except Exception as textract_error:
+                error_msg = str(textract_error).lower()
+
+                # Fallback: try reading as text if it's a zip-related error
+                if "zip" in error_msg or "not a valid" in error_msg:
+                    try:
+                        text_data = extract_text_content(temp_path)
+                        return {
+                            "filename": file.filename,
+                            "content": text_data["raw_text"],
+                            "method": "fallback_text",
+                            "warning": f"Document processing failed, used text fallback: {str(textract_error)}"
+                        }
+                    except Exception as fallback_error:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"File appears corrupted. Original error: {str(textract_error)}"
+                        )
+
+                # Re-raise if it's not a corruption issue
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Text extraction failed: {str(textract_error)}"
+                )
+
+        else:
+            # Unsupported file type - try textract anyway as last resort
+            try:
+                loop = asyncio.get_event_loop()
+                text_bytes = await loop.run_in_executor(
+                    None,
+                    lambda: textract.process(temp_path, encoding="utf-8")
+                )
+                text = text_bytes.decode("utf-8", errors="ignore").strip()
+
+                return {
+                    "filename": file.filename,
+                    "content": text,
+                    "method": "textract_experimental",
+                    "warning": "File type not explicitly supported"
+                }
+            except Exception as e:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Unsupported file type: {file_extension}. Error: {str(e)}"
+                )
+
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Extraction failed: {e}"
+            detail=f"Extraction failed: {str(e)}"
         )
 
     finally:
-        # Always clean up temporary file
+        # Cleanup
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except Exception:
                 pass
+
+
+@app.get("/supported-formats")
+async def supported_formats():
+    """
+    List supported file formats
+    """
+    return {
+        "text_based": list(TEXT_BASED_EXTENSIONS),
+        "document_based": list(TEXTRACT_EXTENSIONS),
+        "note": "Other formats may work but are not guaranteed"
+    }
+
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "version": "1.3"}
